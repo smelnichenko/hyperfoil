@@ -1,42 +1,88 @@
-# CD: Build + Push on push to main
-
+# CD: on push to main - build and push under this commit's sha, smoke-test THAT image, and only then move :latest to it.
+# :latest is what production's nightly load run pulls, so it moves only to an image that has run. A manual run on a
+# branch builds, pushes under its sha and smoke-tests, and promotes nothing: the way a change to the build is proven
+# before its merge (this repo has no pull-request pipeline).
 when:
   - branch: main
     event: push
+  - event: manual
 
 clone:
   - name: git
     image: woodpeckerci/plugin-git
     settings:
       home: /tmp  # non-root: its credentials file in a home it can write
+      partial: false
+      # history, not the commit alone: promote-latest judges :latest's commit an ancestor of this one in this checkout
+      depth: 100
     backend_options:
       kubernetes:
         securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000 }
 
 steps:
+  # BuildKit, rootless (ci-tools' buildkit image, under the node's ci-buildkit AppArmor and seccomp profiles - the only
+  # namespace and pods allowed them): pushed under this commit's sha, labelled with it for promote-latest
   - name: build-and-push
-    image: gcr.io/kaniko-project/executor:debug
+    image: git.pmon.dev/schnappy/buildkit:latest
+    pull: true
     commands:
-      - mkdir -p /kaniko/.docker
-      - |
-        echo "{\"auths\":{\"git.pmon.dev\":{\"username\":\"$REGISTRY_USER\",\"password\":\"$REGISTRY_TOKEN\"}}}" > /kaniko/.docker/config.json
-      - GIT_HASH=$(echo "$CI_COMMIT_SHA" | cut -c1-7)
-      - |
-        /kaniko/executor \
-          --context=. \
-          --dockerfile=Dockerfile \
-          --destination=git.pmon.dev/schnappy/hyperfoil:latest \
-          --destination=git.pmon.dev/schnappy/hyperfoil:$GIT_HASH \
-          --skip-tls-verify-registry=git.pmon.dev \
-          --registry-mirror=nexus.pmon.dev:8082 \
-          --insecure-registry=nexus.pmon.dev:8082 \
-          --cache=false
+      - mkdir -p "$HOME/.docker"
+      - echo "{\"auths\":{\"git.pmon.dev\":{\"username\":\"$REGISTRY_USER\",\"password\":\"$REGISTRY_TOKEN\"}}}" > "$HOME/.docker/config.json"
+      - >-
+        buildctl-daemonless.sh build --frontend dockerfile.v0 --local context=. --local dockerfile=.
+        --opt label:org.opencontainers.image.revision=$CI_COMMIT_SHA
+        --output type=image,name=git.pmon.dev/schnappy/hyperfoil:$CI_COMMIT_SHA,push=true
+        --metadata-file "$CI_WORKSPACE/.hyperfoil.json"
+        --progress plain
     backend_options:
       kubernetes:
-        securityContext: { runAsNonRoot: false, runAsUser: 0, runAsGroup: 0 }  # Kaniko builds as root - root only inside its user namespace
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          apparmorProfile: { type: Localhost, localhostProfile: ci-buildkit }
+          seccompProfile: { type: Localhost, localhostProfile: ci-buildkit.json }
         resources:
           requests: { memory: 512Mi }
           limits: { memory: 2Gi }
+        secrets:
+          - name: woodpecker-ci-secrets
+            key: registry_user
+            target:
+              env: REGISTRY_USER
+          - name: woodpecker-ci-secrets
+            key: registry_token
+            target:
+              env: REGISTRY_TOKEN
+
+  # The image just built (pulled afresh), as production's load run runs it (uid 1001): rclone, which uploads the report,
+  # and the JVM Hyperfoil runs on
+  - name: smoke
+    image: git.pmon.dev/schnappy/hyperfoil:${CI_COMMIT_SHA}
+    pull: true
+    depends_on: [build-and-push]
+    commands:
+      - rclone version
+      - java -version
+    backend_options:
+      kubernetes:
+        securityContext: { runAsNonRoot: true, runAsUser: 1001, runAsGroup: 1001 }
+
+  # Only now :latest - the digest BuildKit pushed and smoke ran, copied (never rebuilt), only forward (ci-tools'
+  # ci-promote-latest), and only on a push to main
+  - name: promote-latest
+    image: git.pmon.dev/schnappy/ci-tools:latest
+    pull: true
+    depends_on: [smoke]
+    when:
+      - event: push
+        branch: main
+    commands:
+      - printf '%s' "$REGISTRY_TOKEN" | crane auth login git.pmon.dev -u "$REGISTRY_USER" --password-stdin
+      - ci-promote-latest git.pmon.dev/schnappy/hyperfoil "$(jq -r '."containerimage.digest"' "$CI_WORKSPACE/.hyperfoil.json")"
+    backend_options:
+      kubernetes:
+        securityContext: { runAsNonRoot: true }  # ci-tools' USER 1000:1000
         secrets:
           - name: woodpecker-ci-secrets
             key: registry_user
