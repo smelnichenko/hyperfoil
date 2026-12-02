@@ -10,7 +10,7 @@ Base: `quay.io/hyperfoil/hyperfoil:0.28.0` + the `rclone` RPM from its GitHub re
 
 ## Build
 
-Woodpecker CD builds and pushes on every push to `main` (`.woodpecker/cd.yaml`, Kaniko). No tests — just `docker build`.
+Woodpecker CD on every push to `main` (`.woodpecker/cd.yaml`): rootless BuildKit (ci-tools' `buildkit` image, under the node's `ci-buildkit` AppArmor and seccomp profiles) pushes `:<full sha>`, a smoke runs that image as production does (uid 1001: `rclone version`, `java -version`), and only then `:latest` moves to it (ci-tools' `ci-promote-latest`). A manual pipeline on a branch builds and smoke-tests without promoting - how a change to the build is proven before its merge. Rollback: `crane copy` a good `:<sha>` to `:latest`.
 
 ## Where it runs
 
