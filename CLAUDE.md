@@ -6,7 +6,7 @@ Custom Hyperfoil load-tester image. Adds `rclone` to the upstream image so runs 
 
 `git.pmon.dev/schnappy/hyperfoil:latest`
 
-Base: `quay.io/hyperfoil/hyperfoil:0.28.0` + the `rclone` RPM from its GitHub release, pinned by version and SHA-256.
+Base: `quay.io/hyperfoil/hyperfoil:0.30.0` + the `rclone` RPM from its GitHub release, pinned by version and SHA-256.
 
 ## Build
 
